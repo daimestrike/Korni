@@ -167,6 +167,83 @@ class TestArchivisionCore(unittest.TestCase):
         self.assertIsInstance(ol, OpenAICompatibleAnalyzer)
         self.assertEqual(ol.provider_name, "ollama")
 
+    def test_web_ui_api_roundtrip(self) -> None:
+        import threading
+        import urllib.request
+        from http.server import ThreadingHTTPServer
+        from archivision.web_ui import ScanManager, make_handler
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            db_path = td_path / "ui.db"
+            fake_pdf = td_path / "sample.pdf"
+            fake_pdf.write_bytes(b"%PDF-1.4")
+
+            db = ArchiveDB(db_path)
+            doc_id = db.upsert_document(fake_pdf, total_pages=10, mode="full", model="gemini-4-hydrogen")
+            db.save_page_analysis(
+                doc_id,
+                fake_pdf.name,
+                PageAnalysis(
+                    page_number=1,
+                    doc_type="marriage_record",
+                    date_text="18.02.1937",
+                    year=1937,
+                    places=["Одесса"],
+                    people=[PersonEntry(surname="Бас", given_name="Алексей")],
+                    summary="Брак Бас Алексея.",
+                    confidence="high",
+                ),
+            )
+            db.close()
+
+            server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(db_path, ScanManager()))
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                # Check HTML page loads
+                html_body = urllib.request.urlopen(f"{base}/", timeout=5).read().decode("utf-8")
+                self.assertIn("Archivision / Korni", html_body)
+
+                # Check search API
+                sr = json.loads(urllib.request.urlopen(f"{base}/api/search?q=%D0%91%D0%B0%D1%81", timeout=5).read().decode("utf-8"))
+                self.assertEqual(len(sr["items"]), 1)
+
+                # Edit page via POST /api/page/save
+                save_payload = json.dumps({
+                    "doc_id": doc_id,
+                    "page_number": 1,
+                    "doc_type": "marriage_record",
+                    "date_text": "18.02.1937",
+                    "year": 1937,
+                    "act_or_case_number": "207",
+                    "archive_ref": "ДАОО Р-8085-9-56",
+                    "confidence": "high",
+                    "places": ["Одесса", "ул. Средняя 19"],
+                    "summary": "Обновлённая запись.",
+                    "people": [
+                        {"surname": "Бас", "alt_surname": "", "given_name": "Алексей", "patronymic": "Кондратьевич", "role": "жених"}
+                    ],
+                }).encode("utf-8")
+                req = urllib.request.Request(
+                    f"{base}/api/page/save",
+                    data=save_payload,
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                )
+                resp = json.loads(urllib.request.urlopen(req, timeout=5).read().decode("utf-8"))
+                self.assertTrue(resp["ok"])
+
+                # Verify edit persisted
+                detail = json.loads(urllib.request.urlopen(f"{base}/api/page?doc_id={doc_id}&page=1", timeout=5).read().decode("utf-8"))
+                self.assertEqual(detail["act_or_case_number"], "207")
+                self.assertEqual(detail["people"][0]["patronymic"], "Кондратьевич")
+            finally:
+                server.shutdown()
+                server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

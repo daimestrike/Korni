@@ -3,12 +3,13 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
+import platform
 import shlex
 import shutil
 import sys
 import tempfile
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 from rich.console import Console
 from rich.panel import Panel
@@ -38,6 +39,7 @@ from .exporter import export_csv, export_html, export_json
 from .pdf_renderer import (
     RenderedBatch,
     discover_inputs,
+    ensure_swift_renderer,
     get_pdf_info,
     render_pdf_batches,
     stitch_images_to_batches,
@@ -58,6 +60,74 @@ DOC_TYPE_RU = {
     "blank": "Пустая стр.",
     "other": "Прочее",
 }
+
+
+def _print_json(data: Any) -> None:
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def cmd_doctor(args: argparse.Namespace, cfg: AppConfig) -> int:
+    """Self-diagnostic check for humans and AI agents."""
+    checks: Dict[str, Any] = {
+        "version": __version__,
+        "python": platform.python_version(),
+        "platform": sys.platform,
+        "provider": cfg.provider,
+        "model": cfg.effective_model(),
+        "base_url": cfg.effective_base_url(),
+        "db_path": str(cfg.db_path),
+        "db_exists": cfg.db_path.exists(),
+        "api_key_configured": bool(cfg.effective_api_key()) or cfg.provider == "ollama",
+        "folder_id_configured": bool(cfg.folder_id) if cfg.provider == "yandex" else True,
+        "pdf_renderer": None,
+        "ok": True,
+        "issues": [],
+    }
+
+    try:
+        swift_bin = ensure_swift_renderer()
+        if swift_bin:
+            checks["pdf_renderer"] = f"swift-pdfkit ({swift_bin})"
+        elif shutil.which("pdftoppm"):
+            checks["pdf_renderer"] = f"pdftoppm ({shutil.which('pdftoppm')})"
+        else:
+            checks["ok"] = False
+            checks["issues"].append("Не найден рендерер PDF: установите Xcode Command Line Tools (macOS) или poppler-utils (Linux).")
+    except Exception as exc:
+        checks["ok"] = False
+        checks["issues"].append(f"Ошибка рендерера PDF: {exc}")
+
+    if not checks["api_key_configured"]:
+        checks["ok"] = False
+        checks["issues"].append(
+            f"Не задан API-ключ для провайдера '{cfg.provider}'. "
+            f"Выполните: ./archivist config --provider {cfg.provider} --api-key ВАШ_КЛЮЧ"
+        )
+    if not checks["folder_id_configured"]:
+        checks["ok"] = False
+        checks["issues"].append(
+            "Для провайдера 'yandex' не задан --folder-id (YANDEX_FOLDER_ID)."
+        )
+
+    if getattr(args, "json_out", False):
+        _print_json(checks)
+        return 0 if checks["ok"] else 1
+
+    table = Table(title="Диагностика Archivision (doctor)", box=box.ROUNDED, show_header=False)
+    table.add_column("Проверка", style="cyan")
+    table.add_column("Статус")
+    table.add_row("Python / ОС", f"{checks['python']} ({checks['platform']})")
+    table.add_row("PDF-рендерер", f"[green]{checks['pdf_renderer']}[/green]" if checks["pdf_renderer"] else "[red]НЕ НАЙДЕН[/red]")
+    table.add_row("Провайдер / Модель", f"{checks['provider']} · {checks['model']}")
+    table.add_row("API-ключ", "[green]OK[/green]" if checks["api_key_configured"] else "[red]НЕ ЗАДАН[/red]")
+    if cfg.provider == "yandex":
+        table.add_row("Yandex Folder ID", "[green]OK[/green]" if checks["folder_id_configured"] else "[red]НЕ ЗАДАН[/red]")
+    table.add_row("База SQLite", f"{checks['db_path']} ({'есть' if checks['db_exists'] else 'создастся при скане'})")
+    table.add_row("Итог", "[bold green]ГОТОВ К РАБОТЕ[/bold green]" if checks["ok"] else "[bold yellow]ТРЕБУЕТСЯ НАСТРОЙКА[/bold yellow]")
+    console.print(table)
+    for issue in checks["issues"]:
+        console.print(f"[yellow]• {issue}[/yellow]")
+    return 0 if checks["ok"] else 1
 
 
 def _parse_grid(grid_str: str) -> tuple[int, int]:
@@ -106,6 +176,22 @@ def cmd_config(args: argparse.Namespace, cfg: AppConfig) -> int:
         console.print("[green]Настройки сохранены.[/green]")
 
     eff_key = cfg.effective_api_key()
+    if getattr(args, "json_out", False):
+        _print_json(
+            {
+                "provider": cfg.provider,
+                "model": cfg.effective_model(),
+                "base_url": cfg.effective_base_url(),
+                "api_key_set": bool(eff_key),
+                "folder_id": cfg.folder_id,
+                "gigachat_scope": cfg.gigachat_scope,
+                "gigachat_verify_ssl": cfg.gigachat_verify_ssl,
+                "db_path": str(cfg.db_path),
+                "workers": cfg.workers,
+            }
+        )
+        return 0
+
     masked = (
         (eff_key[:6] + "..." + eff_key[-4:])
         if eff_key and len(eff_key) > 12
@@ -284,6 +370,9 @@ def cmd_search(args: argparse.Namespace, cfg: AppConfig) -> int:
     try:
         if args.fulltext:
             hits = db.search_fulltext(args.query, limit=args.limit)
+            if getattr(args, "json_out", False):
+                _print_json(hits)
+                return 0
             if not hits:
                 console.print(f"[yellow]По полнотекстовому запросу «{args.query}» ничего не найдено.[/yellow]")
                 return 0
@@ -315,6 +404,9 @@ def cmd_search(args: argparse.Namespace, cfg: AppConfig) -> int:
             place=args.place,
             limit=args.limit,
         )
+        if getattr(args, "json_out", False):
+            _print_json(rows)
+            return 0
         if not rows:
             hint = "" if args.fuzzy else " Попробуйте с флагом --fuzzy или --fulltext."
             console.print(f"[yellow]Ничего не найдено по запросу «{args.query}».{hint}[/yellow]")
@@ -360,8 +452,14 @@ def cmd_show(args: argparse.Namespace, cfg: AppConfig) -> int:
     try:
         detail = db.get_page_detail(args.doc_id, args.page)
         if not detail:
+            if getattr(args, "json_out", False):
+                _print_json({"error": "not_found"})
+                return 1
             console.print(f"[red]Страница doc_id={args.doc_id}, page={args.page} не найдена в базе.[/red]")
             return 1
+        if getattr(args, "json_out", False):
+            _print_json(detail)
+            return 0
 
         dtype = DOC_TYPE_RU.get(detail["doc_type"], detail["doc_type"])
         header = (
@@ -403,6 +501,9 @@ def cmd_docs(args: argparse.Namespace, cfg: AppConfig) -> int:
     db = ArchiveDB(cfg.db_path)
     try:
         docs = db.list_documents()
+        if getattr(args, "json_out", False):
+            _print_json(docs)
+            return 0
         if not docs:
             console.print("[yellow]База пока пуста. Запустите: archivist scan <путь_к_pdf>[/yellow]")
             return 0
@@ -433,6 +534,9 @@ def cmd_stats(args: argparse.Namespace, cfg: AppConfig) -> int:
     db = ArchiveDB(cfg.db_path)
     try:
         st = db.get_stats()
+        if getattr(args, "json_out", False):
+            _print_json(st)
+            return 0
         console.print(
             Panel.fit(
                 f"Документов: [bold cyan]{st['documents']}[/bold cyan]\n"
@@ -486,16 +590,40 @@ def cmd_export(args: argparse.Namespace, cfg: AppConfig) -> int:
         db.close()
 
 
+def cmd_ui(args: argparse.Namespace, cfg: AppConfig) -> int:
+    from .web_ui import run_web_ui
+
+    run_web_ui(
+        db_path=cfg.db_path,
+        host=args.host,
+        port=args.port,
+        open_browser=not args.no_browser,
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="archivist",
         description="Archivision — автономный разбор старых архивных документов (Кто / Что / Откуда).",
     )
     parser.add_argument("--db", help="Путь к базе SQLite (по умолчанию ~/.archivision/archive.db)")
+    parser.add_argument("--json", dest="json_out", action="store_true", help="Вывод в формате JSON (удобно для ИИ-агентов и скриптов)")
     sub = parser.add_subparsers(dest="command")
+
+    # doctor
+    p_doc = sub.add_parser("doctor", help="Проверить окружение, PDF-рендерер, провайдера и API-ключ")
+    p_doc.add_argument("--json", dest="json_out", action="store_true", help="Вывод в JSON")
+
+    # ui
+    p_ui = sub.add_parser("ui", help="Запустить локальный веб-интерфейс (картинка слева, редактируемая таблица справа)")
+    p_ui.add_argument("--host", default="127.0.0.1", help="Хост (по умолчанию 127.0.0.1)")
+    p_ui.add_argument("--port", type=int, default=8765, help="Порт (по умолчанию 8765)")
+    p_ui.add_argument("--no-browser", action="store_true", help="Не открывать браузер автоматически")
 
     # config
     p_cfg = sub.add_parser("config", help="Показать или сохранить настройки (провайдер, API-ключ, модель, потоки)")
+    p_cfg.add_argument("--json", dest="json_out", action="store_true", help="Вывод в JSON")
     p_cfg.add_argument("--provider", help="Провайдер: gemini | openai | openrouter | ollama | gigachat (sber) | yandex (alice)")
     p_cfg.add_argument("--api-key", help="API-ключ (или Authorization Key для GigaChat)")
     p_cfg.add_argument("--model", help="Модель (hydrogen, flash-lite, neon, gpt-4o-mini, GigaChat-2-Max, qwen3.6-35b-a3b...)")
@@ -531,15 +659,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_search.add_argument("--type", dest="doc_type", help="Фильтр по типу документа (marriage_record, nkvd_case...)")
     p_search.add_argument("--place", help="Фильтр по месту/городу/селу")
     p_search.add_argument("--limit", type=int, default=100, help="Максимум результатов")
+    p_search.add_argument("--json", dest="json_out", action="store_true", help="Вывод в JSON")
 
     # show
     p_show = sub.add_parser("show", help="Показать полную карточку страницы (кто, что, откуда)")
     p_show.add_argument("doc_id", type=int, help="ID документа (из команды docs)")
     p_show.add_argument("page", type=int, help="Номер страницы")
+    p_show.add_argument("--json", dest="json_out", action="store_true", help="Вывод в JSON")
 
     # docs & stats
-    sub.add_parser("docs", help="Список документов в базе")
-    sub.add_parser("stats", help="Статистика базы")
+    p_docs = sub.add_parser("docs", help="Список документов в базе")
+    p_docs.add_argument("--json", dest="json_out", action="store_true", help="Вывод в JSON")
+    p_stats = sub.add_parser("stats", help="Статистика базы")
+    p_stats.add_argument("--json", dest="json_out", action="store_true", help="Вывод в JSON")
 
     # export
     p_exp = sub.add_parser("export", help="Экспорт базы в CSV (Excel), JSON или HTML")
@@ -587,6 +719,10 @@ def dispatch(args: argparse.Namespace, cfg: AppConfig) -> int:
     if getattr(args, "db", None):
         cfg.db_path = Path(args.db).expanduser()
     cmd = args.command
+    if cmd == "doctor":
+        return cmd_doctor(args, cfg)
+    if cmd == "ui":
+        return cmd_ui(args, cfg)
     if cmd == "config":
         return cmd_config(args, cfg)
     if cmd == "scan":
