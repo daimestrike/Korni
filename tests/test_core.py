@@ -8,6 +8,15 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from archivision.analyzer import (
+    GigaChatArchiveAnalyzer,
+    OpenAICompatibleAnalyzer,
+    YandexArchiveAnalyzer,
+    build_multipart_form_data,
+    create_analyzer,
+    extract_json_block,
+)
+from archivision.config import AppConfig, resolve_provider_name
 from archivision.db import ArchiveDB, levenshtein_max1, normalize_surname
 from archivision.exporter import export_csv, export_html, export_json
 from archivision.models import PageAnalysis, PersonEntry
@@ -115,6 +124,48 @@ class TestArchivisionCore(unittest.TestCase):
             swift_bin = ensure_swift_renderer()
             self.assertIsNotNone(swift_bin)
             self.assertTrue(swift_bin.exists())
+
+    def test_providers_and_json_extraction(self) -> None:
+        # Provider alias resolution
+        self.assertEqual(resolve_provider_name("sber"), "gigachat")
+        self.assertEqual(resolve_provider_name("alice"), "yandex")
+        self.assertEqual(resolve_provider_name("алиса"), "yandex")
+        self.assertEqual(resolve_provider_name("openrouter"), "openrouter")
+
+        # JSON fence extraction
+        fenced = 'Вот результат:\n```json\n{"pages": []}\n```\nГотово.'
+        self.assertEqual(extract_json_block(fenced), '{"pages": []}')
+
+        # OpenAI-compatible payload
+        oa = create_analyzer(
+            AppConfig(provider="openai", api_key="sk-test", base_url="https://example.com/v1", model="gpt-4o-mini")
+        )
+        self.assertIsInstance(oa, OpenAICompatibleAnalyzer)
+        payload = oa._build_chat_payload("test prompt", "AAAA")
+        self.assertEqual(payload["model"], "gpt-4o-mini")
+        self.assertEqual(payload["messages"][1]["content"][1]["type"], "image_url")
+
+        # Yandex / Alice model URI formatting
+        ya = create_analyzer(
+            AppConfig(provider="yandex", api_key="AQVN-test", folder_id="b1g12345", model="qwen3.6-35b-a3b")
+        )
+        self.assertIsInstance(ya, YandexArchiveAnalyzer)
+        self.assertEqual(ya.model, "gpt://b1g12345/qwen3.6-35b-a3b")
+        self.assertEqual(ya.auth_scheme, "Api-Key")
+
+        # Sber GigaChat + multipart encoding
+        gc = create_analyzer(AppConfig(provider="gigachat", api_key="base64-auth-key"))
+        self.assertIsInstance(gc, GigaChatArchiveAnalyzer)
+        self.assertEqual(gc.model, "GigaChat-2-Max")
+        body, ctype = build_multipart_form_data({"purpose": "general"}, "file", "p1.jpg", b"\xff\xd8\xff")
+        self.assertIn("multipart/form-data; boundary=", ctype)
+        self.assertIn(b'name="purpose"', body)
+        self.assertIn(b'filename="p1.jpg"', body)
+
+        # Ollama works without API key
+        ol = create_analyzer(AppConfig(provider="ollama"))
+        self.assertIsInstance(ol, OpenAICompatibleAnalyzer)
+        self.assertEqual(ol.provider_name, "ollama")
 
 
 if __name__ == "__main__":

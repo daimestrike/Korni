@@ -25,8 +25,14 @@ from rich.table import Table
 from rich import box
 
 from . import __version__
-from .analyzer import GeminiArchiveAnalyzer
-from .config import AppConfig, SUPPORTED_MODELS, resolve_model_name
+from .analyzer import create_analyzer
+from .config import (
+    AppConfig,
+    PROVIDER_DEFAULTS,
+    SUPPORTED_MODELS,
+    resolve_model_name,
+    resolve_provider_name,
+)
 from .db import ArchiveDB
 from .exporter import export_csv, export_html, export_json
 from .pdf_renderer import (
@@ -63,11 +69,30 @@ def _parse_grid(grid_str: str) -> tuple[int, int]:
 
 def cmd_config(args: argparse.Namespace, cfg: AppConfig) -> int:
     changed = False
+    if args.provider is not None:
+        cfg.provider = resolve_provider_name(args.provider)
+        if args.model is None:
+            cfg.model = None  # reset model so new provider's default applies
+        if args.base_url is None:
+            cfg.base_url = None
+        changed = True
     if args.api_key is not None:
         cfg.api_key = args.api_key.strip()
         changed = True
     if args.model is not None:
         cfg.model = resolve_model_name(args.model)
+        changed = True
+    if args.base_url is not None:
+        cfg.base_url = args.base_url.strip() or None
+        changed = True
+    if args.folder_id is not None:
+        cfg.folder_id = args.folder_id.strip() or None
+        changed = True
+    if args.gigachat_scope is not None:
+        cfg.gigachat_scope = args.gigachat_scope.strip()
+        changed = True
+    if args.gigachat_verify_ssl is not None:
+        cfg.gigachat_verify_ssl = args.gigachat_verify_ssl.lower() in ("1", "true", "yes", "on")
         changed = True
     if args.db is not None:
         cfg.db_path = Path(args.db).expanduser()
@@ -80,15 +105,27 @@ def cmd_config(args: argparse.Namespace, cfg: AppConfig) -> int:
         cfg.save()
         console.print("[green]Настройки сохранены.[/green]")
 
-    masked = (cfg.api_key[:6] + "..." + cfg.api_key[-4:]) if cfg.api_key and len(cfg.api_key) > 12 else ("установлен" if cfg.api_key else "[red]НЕ ЗАДАН[/red]")
+    eff_key = cfg.effective_api_key()
+    masked = (
+        (eff_key[:6] + "..." + eff_key[-4:])
+        if eff_key and len(eff_key) > 12
+        else ("установлен" if eff_key else "[red]НЕ ЗАДАН[/red]")
+    )
     table = Table(title="Текущие настройки Archivision", box=box.ROUNDED, show_header=False)
     table.add_column("Параметр", style="cyan")
     table.add_column("Значение")
-    table.add_row("API-ключ Gemini", masked)
-    table.add_row("Модель по умолчанию", cfg.model)
+    table.add_row("Провайдер", f"[bold green]{cfg.provider}[/bold green] (доступны: {', '.join(PROVIDER_DEFAULTS.keys())})")
+    table.add_row("Модель", cfg.effective_model())
+    table.add_row("Base URL", cfg.effective_base_url() or "по умолчанию (Gemini Interactions API)")
+    table.add_row("API-ключ", masked if cfg.provider != "ollama" else "[dim]не требуется (ollama)[/dim]")
+    if cfg.provider == "yandex" or cfg.folder_id:
+        table.add_row("Yandex Folder ID", cfg.folder_id or "[red]НЕ ЗАДАН[/red]")
+    if cfg.provider == "gigachat":
+        table.add_row("GigaChat Scope", cfg.gigachat_scope)
+        table.add_row("GigaChat Verify SSL", str(cfg.gigachat_verify_ssl))
     table.add_row("База данных (SQLite)", str(cfg.db_path))
     table.add_row("Потоков распознавания", str(cfg.workers))
-    table.add_row("Доступные алиасы моделей", ", ".join(f"{k} -> {v}" for k, v in SUPPORTED_MODELS.items()))
+    table.add_row("Алиасы моделей", ", ".join(f"{k} -> {v}" for k, v in SUPPORTED_MODELS.items()))
     console.print(table)
     return 0
 
@@ -99,7 +136,8 @@ def cmd_scan(args: argparse.Namespace, cfg: AppConfig) -> int:
         console.print(f"[red]Путь не найден:[/red] {target}")
         return 1
 
-    model = resolve_model_name(args.model) if args.model else cfg.model
+    provider = resolve_provider_name(args.provider) if args.provider else cfg.provider
+    model = cfg.effective_model(override=args.model, provider=provider)
     workers = max(1, args.workers or cfg.workers)
     mode = args.mode
 
@@ -117,14 +155,21 @@ def cmd_scan(args: argparse.Namespace, cfg: AppConfig) -> int:
         console.print(f"[yellow]Не найдено PDF или изображений в:[/yellow] {target}")
         return 1
 
-    analyzer = GeminiArchiveAnalyzer(api_key=cfg.api_key or "", model=model)
+    analyzer = create_analyzer(
+        cfg,
+        provider_override=provider,
+        model_override=args.model,
+        base_url_override=args.base_url,
+        folder_id_override=args.folder_id,
+    )
     db = ArchiveDB(cfg.db_path)
 
     console.print(
         Panel.fit(
             f"[bold cyan]Archivision v{__version__}[/bold cyan] · Автономное сканирование\n"
             f"Источник: [white]{target}[/white] ({len(inputs)} док.)\n"
-            f"Модель: [green]{model}[/green] · Режим: [yellow]{mode}[/yellow] (сетка {cols}x{rows}) · Потоков: {workers}\n"
+            f"Провайдер: [bold green]{analyzer.provider_name}[/bold green] · Модель: [green]{analyzer.model}[/green]\n"
+            f"Режим: [yellow]{mode}[/yellow] (сетка {cols}x{rows}) · Потоков: {workers}\n"
             f"База: [dim]{cfg.db_path}[/dim]",
             border_style="cyan",
         )
@@ -450,9 +495,14 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command")
 
     # config
-    p_cfg = sub.add_parser("config", help="Показать или сохранить настройки (API-ключ, модель, потоки)")
-    p_cfg.add_argument("--api-key", help="Gemini API ключ")
-    p_cfg.add_argument("--model", help="Модель (hydrogen | flash-lite | neon | argon или полное имя)")
+    p_cfg = sub.add_parser("config", help="Показать или сохранить настройки (провайдер, API-ключ, модель, потоки)")
+    p_cfg.add_argument("--provider", help="Провайдер: gemini | openai | openrouter | ollama | gigachat (sber) | yandex (alice)")
+    p_cfg.add_argument("--api-key", help="API-ключ (или Authorization Key для GigaChat)")
+    p_cfg.add_argument("--model", help="Модель (hydrogen, flash-lite, neon, gpt-4o-mini, GigaChat-2-Max, qwen3.6-35b-a3b...)")
+    p_cfg.add_argument("--base-url", help="Свой OpenAI-совместимый Base URL (например https://openrouter.ai/api/v1)")
+    p_cfg.add_argument("--folder-id", help="Yandex Cloud Folder ID (для провайдера yandex / alice)")
+    p_cfg.add_argument("--gigachat-scope", help="Scope для GigaChat: GIGACHAT_API_PERS | GIGACHAT_API_B2B | GIGACHAT_API_CORP")
+    p_cfg.add_argument("--gigachat-verify-ssl", help="Проверка SSL для GigaChat: true | false (по умолчанию false)")
     p_cfg.add_argument("--workers", type=int, help="Количество параллельных потоков")
     p_cfg.add_argument("--db", help="Путь к файлу SQLite")
 
@@ -462,7 +512,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.add_argument("--mode", choices=["auto", "full", "zags", "single"], default="auto",
                         help="Режим: auto/full (2x2 полные стр.), zags (3x5 шапки ЗАГС), single (по 1 стр.)")
     p_scan.add_argument("--grid", help="Своя сетка контакт-листа, например 2x2, 3x5, 1x1")
-    p_scan.add_argument("--model", help="Модель (hydrogen, flash-lite, neon, argon)")
+    p_scan.add_argument("--provider", help="Переопределить провайдер (gemini | openai | openrouter | ollama | gigachat | yandex)")
+    p_scan.add_argument("--model", help="Переопределить модель")
+    p_scan.add_argument("--base-url", help="Переопределить Base URL (для любых OpenAI-совместимых API)")
+    p_scan.add_argument("--folder-id", help="Переопределить Yandex Folder ID")
     p_scan.add_argument("--workers", type=int, help="Число параллельных запросов к API")
     p_scan.add_argument("--start-page", type=int, help="Начать со страницы N")
     p_scan.add_argument("--end-page", type=int, help="Закончить на странице N")
